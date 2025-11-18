@@ -1,0 +1,451 @@
+import streamlit as st
+from pypdf import PdfReader 
+from langchain.text_splitter import RecursiveCharacterTextSplitter
+import os
+from langchain_google_genai import GoogleGenerativeAIEmbeddings
+import google.generativeai as genai
+from langchain_community.vectorstores import FAISS 
+from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain.chains.question_answering import load_qa_chain
+from langchain.prompts import PromptTemplate
+from dotenv import load_dotenv
+
+
+EMBEDDING_MODEL = "models/text-embedding-004" 
+LLM_MODEL = "gemini-2.5-flash" # Replaced "gemini-pro" which was causing 404 errors
+
+load_dotenv()
+os.getenv("GOOGLE_API_KEY")
+genai.configure(api_key=os.getenv("GOOGLE_API_KEY"))
+
+
+
+
+def check_password(username, password):
+    """
+    Checks if the username and password match a valid user.
+    """
+    VALID_USERNAME = "user"
+    VALID_PASSWORD = "pass123" 
+    
+    if username == VALID_USERNAME and password == VALID_PASSWORD:
+        return True
+    return False
+
+def login_page():
+    """
+    Displays the login form and handles authentication.
+    """
+    st.set_page_config(page_title="Login to PDF Chat", layout="centered")
+    
+    st.markdown("""
+        <style>
+        .login-container {
+            max-width: 400px;
+            padding: 30px;
+            margin: 0 auto;
+            background-color: #f0f2f6;
+            border-radius: 10px;
+            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.1);
+            text-align: center;
+        }
+        .stButton>button {
+            width: 100%;
+            background-color: #4CAF50;
+            color: white;
+            font-weight: bold;
+            border-radius: 8px;
+            transition: all 0.3s ease;
+        }
+        .stButton>button:hover {
+            background-color: #45a049;
+            box-shadow: 0 4px 8px rgba(0, 0, 0, 0.2);
+        }
+        </style>
+        <div class="login-container">
+        <h1>Welcome Back 🔒</h1>
+        </div>
+    """, unsafe_allow_html=True)
+    
+
+    col1, col2, col3 = st.columns([1, 2, 1])
+    with col2:
+        with st.form("login_form", clear_on_submit=False):
+            st.subheader("Sign In")
+            st.info("Use **Username: `user`** and **Password: `pass123`**")
+            
+            username = st.text_input("Username")
+            password = st.text_input("Password", type="password")
+            submitted = st.form_submit_button("Login")
+
+            if submitted:
+                if check_password(username, password):
+                    st.session_state.logged_in = True
+                    st.session_state.username = username
+                    st.toast(f"Welcome, {username}! Access Granted.", icon="✅")
+                    st.rerun() 
+                else:
+                    st.error("Incorrect username or password")
+
+
+
+
+def get_pdf_text(pdf_docs):
+    text=""
+    for pdf in pdf_docs:
+        pdf_reader= PdfReader(pdf)
+        for page in pdf_reader.pages:
+            text+= page.extract_text()
+    return text
+
+def get_text_chunks(text):
+    text_splitter = RecursiveCharacterTextSplitter(chunk_size=10000, chunk_overlap=1000)
+    chunks = text_splitter.split_text(text)
+    return chunks
+
+def get_vector_store(text_chunks):
+    embeddings = GoogleGenerativeAIEmbeddings(model = EMBEDDING_MODEL)
+    vector_store = FAISS.from_texts(text_chunks, embedding=embeddings)
+    vector_store.save_local("faiss_index")
+
+def get_conversational_chain():
+    prompt_template = """
+    Answer the question as detailed as possible from the provided context, make sure to provide all the details, if the answer is not in
+    provided context just say, "answer is not available in the context", don't provide the wrong answer\n\n
+    Context:\n {context}?\n
+    Question: \n{question}\n
+
+    Answer:
+    """
+
+    model = ChatGoogleGenerativeAI(model=LLM_MODEL, temperature=0.3)
+
+    prompt = PromptTemplate(template = prompt_template, input_variables = ["context", "question"])
+    chain = load_qa_chain(model, chain_type="stuff", prompt=prompt)
+
+    return chain
+
+def user_input(user_question):
+    # Ensure the FAISS index directory exists before loading
+    if not os.path.exists("faiss_index"):
+        st.warning("Please upload and process PDF files first to create the vector index.")
+        return
+        
+    embeddings = GoogleGenerativeAIEmbeddings(model = EMBEDDING_MODEL)
+    
+    # Load the vector store (Added allow_dangerous_deserialization for safety with local files)
+    new_db = FAISS.load_local("faiss_index", embeddings, allow_dangerous_deserialization=True)
+    docs = new_db.similarity_search(user_question)
+
+    chain = get_conversational_chain()
+    
+    with st.spinner("Searching and Generating Response..."):
+        response = chain(
+            {"input_documents":docs, "question": user_question}
+            , return_only_outputs=True)
+
+    st.markdown(f"**Reply:**\n\n{response['output_text']}")
+
+
+
+
+def main_app():
+    """
+    The main Streamlit application interface for PDF Chat.
+    """
+    st.set_page_config(page_title="Chat PDF", layout="wide")
+    st.header(f"Chat with PDF using Gemini  (Logged in as {st.session_state.username})")
+
+   
+    with st.sidebar:
+        if st.button("Logout", key="logout_btn"):
+            st.session_state.logged_in = False
+            st.session_state.username = ""
+            st.toast("Logged out successfully.", icon="👋")
+            st.rerun() 
+    
+   
+
+    user_question = st.text_input("Ask a Question from the PDF Files")
+
+    if user_question:
+        user_input(user_question)
+
+    faiss_index_exists = os.path.exists("faiss_index")
+
+    with st.sidebar:
+        st.title("Menu:")
+        pdf_docs = st.file_uploader("Upload your PDF Files and Click on the Submit & Process Button", accept_multiple_files=True)
+        
+        if faiss_index_exists:
+            st.info("✅ Vector Index found! Skip processing and ask questions.")
+        
+        if st.button("Submit & Process"):
+            if faiss_index_exists and pdf_docs:
+                st.warning("Processing will overwrite the existing index and consume API quota.")
+            
+            if pdf_docs:
+                with st.spinner("Processing..."):
+                    try:
+                        raw_text = get_pdf_text(pdf_docs)
+                        text_chunks = get_text_chunks(raw_text)
+                        get_vector_store(text_chunks)
+                        st.success("Vector Index Created Successfully! You can now ask questions.")
+                    except Exception as e:
+                        if "429" in str(e):
+                            st.error(f"Quota Exceeded (429): The **{EMBEDDING_MODEL}** model quota is exhausted. Please take action on your Google AI account to resolve this permanently. ")
+                            st.markdown("""
+                            1.  **Wait 24 hours** for the quota to reset.
+                            2.  **Enable billing** on your Google AI account for higher quotas.
+                            """)
+                        else:
+                            st.error(f"An unexpected API error occurred: {e}")
+            else:
+                st.error("Please upload at least one PDF file.")
+
+
+
+
+if __name__ == "__main__":
+    if 'logged_in' not in st.session_state:
+        st.session_state.logged_in = False
+    if 'username' not in st.session_state:
+        st.session_state.username = ""
+
+    if st.session_state.logged_in:
+        main_app()
+    else:
+        login_page()
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+import streamlit as st
+from pypdf import PdfReader
+from langchain.text_splitter import RecursiveCharacterTextSplitter
+import os, json
+from langchain_google_genai import GoogleGenerativeAIEmbeddings
+import google.generativeai as genai
+from langchain_community.vectorstores import FAISS
+from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain.chains.question_answering import load_qa_chain
+from langchain.prompts import PromptTemplate
+from dotenv import load_dotenv
+
+# ---------------- CONFIG ----------------
+EMBEDDING_MODEL = "models/text-embedding-004"
+LLM_MODEL = "gemini-2.5-flash"
+USER_DATA_FILE = "user_data.json"
+VECTOR_DIR = "vector_stores"
+
+load_dotenv()
+genai.configure(api_key=os.getenv("GOOGLE_API_KEY"))
+os.makedirs(VECTOR_DIR, exist_ok=True)
+
+
+# ---------------- AUTH HELPERS ----------------
+def load_user_data():
+    if not os.path.exists(USER_DATA_FILE):
+        return {}
+    with open(USER_DATA_FILE, "r") as f:
+        return json.load(f)
+
+def save_user_data(data):
+    with open(USER_DATA_FILE, "w") as f:
+        json.dump(data, f, indent=4)
+
+def create_user(username, password):
+    users = load_user_data()
+    if username in users:
+        return False
+    users[username] = {"password": password}
+    save_user_data(users)
+    os.makedirs(os.path.join(VECTOR_DIR, username), exist_ok=True)
+    return True
+
+def check_login(username, password):
+    users = load_user_data()
+    return username in users and users[username]["password"] == password
+
+
+# ---------------- PDF HELPERS ----------------
+def get_pdf_text_with_metadata(pdf_docs):
+    pages_with_meta = []
+    for pdf in pdf_docs:
+        pdf_reader = PdfReader(pdf)
+        filename = pdf.name
+        for page_num, page in enumerate(pdf_reader.pages, start=1):
+            text = page.extract_text()
+            if text:
+                pages_with_meta.append({
+                    "content": text,
+                    "metadata": {"source": filename, "page": page_num}
+                })
+    return pages_with_meta
+
+def get_text_chunks_with_metadata(pages_with_meta):
+    splitter = RecursiveCharacterTextSplitter(chunk_size=10000, chunk_overlap=1000)
+    chunks, metas = [], []
+    for page in pages_with_meta:
+        splits = splitter.split_text(page["content"])
+        chunks.extend(splits)
+        metas.extend([page["metadata"]] * len(splits))
+    return chunks, metas
+
+def get_vector_store(text_chunks, metadatas, username, project_name):
+    embeddings = GoogleGenerativeAIEmbeddings(model=EMBEDDING_MODEL)
+    vector_store = FAISS.from_texts(text_chunks, embedding=embeddings, metadatas=metadatas)
+    save_path = os.path.join(VECTOR_DIR, username, project_name)
+    os.makedirs(save_path, exist_ok=True)
+    vector_store.save_local(save_path)
+
+def get_conversational_chain():
+    prompt_template = """
+    Answer the question as detailed as possible from the provided context. 
+    If the answer is not available, say "answer is not available in the context".
+    
+    Context:
+    {context}
+    Question: {question}
+
+    Answer:
+    """
+    model = ChatGoogleGenerativeAI(model=LLM_MODEL, temperature=0.3)
+    prompt = PromptTemplate(template=prompt_template, input_variables=["context", "question"])
+    return load_qa_chain(model, chain_type="stuff", prompt=prompt)
+
+
+# ---------------- MAIN LOGIC ----------------
+def user_input(user_question, username, project_name):
+    embeddings = GoogleGenerativeAIEmbeddings(model=EMBEDDING_MODEL)
+    chain = get_conversational_chain()
+
+    user_folder = os.path.join(VECTOR_DIR, username)
+
+    if project_name == "Search All":
+        docs = []
+        for project in os.listdir(user_folder):
+            path = os.path.join(user_folder, project)
+            new_db = FAISS.load_local(path, embeddings, allow_dangerous_deserialization=True)
+            docs.extend(new_db.similarity_search(user_question, k=2))
+    else:
+        project_path = os.path.join(user_folder, project_name)
+        if not os.path.exists(project_path):
+            st.warning("Project not found.")
+            return
+        new_db = FAISS.load_local(project_path, embeddings, allow_dangerous_deserialization=True)
+        docs = new_db.similarity_search(user_question)
+
+    with st.spinner("Generating response..."):
+        response = chain({"input_documents": docs, "question": user_question}, return_only_outputs=True)
+
+    st.markdown(f"### 🧠 Answer\n{response['output_text']}")
+    st.markdown("---")
+
+    st.markdown("### 📄 Sources")
+    for i, doc in enumerate(docs, start=1):
+        meta = doc.metadata
+        src = meta.get("source", "Unknown")
+        pg = meta.get("page", "N/A")
+        snippet = doc.page_content[:300].replace("\n", " ") + "..."
+        st.markdown(f"**{i}.** `{src}` — *Page {pg}*")
+        st.caption(snippet)
+
+
+def main_app():
+    username = st.session_state.username
+    st.set_page_config(page_title="Chat with PDFs", layout="wide")
+    st.header(f"Chat with PDF using Gemini (Logged in as {username})")
+
+    with st.sidebar:
+        if st.button("Logout"):
+            st.session_state.logged_in = False
+            st.session_state.username = ""
+            st.toast("Logged out!", icon="👋")
+            st.rerun()
+
+    st.sidebar.title("📂 Manage Projects")
+    project_name = st.text_input("Enter new Project Name")
+    pdf_docs = st.file_uploader("Upload PDF files", accept_multiple_files=True)
+
+    if st.button("Submit & Process"):
+        if not project_name:
+            st.error("Please enter a project name.")
+        elif not pdf_docs:
+            st.error("Please upload at least one PDF.")
+        else:
+            with st.spinner(f"Processing '{project_name}'..."):
+                try:
+                    pages = get_pdf_text_with_metadata(pdf_docs)
+                    chunks, metas = get_text_chunks_with_metadata(pages)
+                    if not chunks:
+                            st.error("No readable text found in the uploaded PDF(s). Please upload a text-based PDF.")
+                            return
+                    get_vector_store(chunks, metas, username, project_name)
+                    st.success(f"✅ Project '{project_name}' added for user '{username}'.")
+                except Exception as e:
+                    st.error(f"Error: {e}")
+
+    user_folder = os.path.join(VECTOR_DIR, username)
+    os.makedirs(user_folder, exist_ok=True)
+    available_projects = ["Search All"] + os.listdir(user_folder)
+    selected_project = st.selectbox("Select Project", available_projects)
+
+    question = st.text_input("Ask a Question:")
+    if question:
+        user_input(question, username, selected_project)
+
+
+# ---------------- LOGIN/SIGNUP ----------------
+def login_signup_page():
+    st.set_page_config(page_title="Login or Sign Up", layout="centered")
+    st.markdown("<h2 style='text-align:center;'>PDF QA System 🔐</h2>", unsafe_allow_html=True)
+
+    tab_login, tab_signup = st.tabs(["🔑 Login", "📝 Sign Up"])
+
+    with tab_login:
+        username = st.text_input("Username", key="login_user")
+        password = st.text_input("Password", type="password", key="login_pass")
+        if st.button("Login"):
+            if check_login(username, password):
+                st.session_state.logged_in = True
+                st.session_state.username = username
+                st.toast(f"Welcome back, {username}!", icon="✅")
+                st.rerun()
+            else:
+                st.error("Invalid credentials!")
+
+    with tab_signup:
+        new_user = st.text_input("Create Username", key="signup_user")
+        new_pass = st.text_input("Create Password", type="password", key="signup_pass")
+        if st.button("Sign Up"):
+            if not new_user or not new_pass:
+                st.error("Please enter username and password.")
+            elif create_user(new_user, new_pass):
+                st.success("Account created! You can now log in.")
+            else:
+                st.warning("Username already exists!")
+
+
+# ---------------- ENTRY POINT ----------------
+if __name__ == "__main__":
+    if "logged_in" not in st.session_state:
+        st.session_state.logged_in = False
+    if "username" not in st.session_state:
+        st.session_state.username = ""
+
+    if st.session_state.logged_in:
+        main_app()
+    else:
+        login_signup_page()
